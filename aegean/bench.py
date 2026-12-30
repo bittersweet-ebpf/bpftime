@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Run vanilla / kernel eBPF / bpftime micro-benchmarks.
+"""Run vanilla / kernel eBPF / bpftime / aegean micro-benchmarks.
 
 On the host this re-execs itself inside the toolchain container with the
-bpftime tree bind-mounted at /bpftime.
+bpftime tree bind-mounted at /bpftime and the runtime tree at /runtime.
 """
 
 from __future__ import annotations
@@ -22,6 +22,8 @@ from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 BPFTIME_ROOT = SCRIPT_DIR.parent
+WORKSPACE_ROOT = BPFTIME_ROOT.parent.parent
+RUNTIME_ROOT = Path(os.environ.get("AEGEAN_RUNTIME", WORKSPACE_ROOT / "runtime"))
 IMAGE = os.environ.get("AEGEAN_BPFTIME_IMAGE", "aegean-bpftime:ubuntu24.04")
 RESULTS_BASE = SCRIPT_DIR / "results"
 
@@ -32,6 +34,9 @@ TEST_BIN = BPFTIME_ROOT / "benchmark/test"
 UPROBE_BIN = BPFTIME_ROOT / "benchmark/uprobe/uprobe"
 SYSCALL_BIN = BPFTIME_ROOT / "benchmark/syscall/syscall"
 VICTIM_BIN = BPFTIME_ROOT / "benchmark/syscall/victim"
+AEGEAN_HOOK_SO = SCRIPT_DIR / "build/libaegean_hook_user.so"
+AEGEAN_POLICY_SO = SCRIPT_DIR / "build/libaegean_bench_policy.so"
+SYSTEMS = ("vanilla", "ebpf", "bpftime", "aegean")
 
 UPROBE_METRICS = [
     "__bench_uprobe",
@@ -75,6 +80,9 @@ def reexec_in_container(argv: list[str]) -> None:
     if inspect.returncode != 0:
         sys.exit(f"[bench] image {IMAGE} missing; run {SCRIPT_DIR}/env.sh first")
 
+    if not (RUNTIME_ROOT / "hook/user/user_tramp.c").exists():
+        sys.exit(f"[bench] runtime tree missing: {RUNTIME_ROOT}")
+
     cmd = docker_bin() + [
         "run",
         "--rm",
@@ -83,8 +91,12 @@ def reexec_in_container(argv: list[str]) -> None:
         "seccomp=unconfined",
         "-e",
         "AEGEAN_IN_CONTAINER=1",
+        "-e",
+        "AEGEAN_RUNTIME=/runtime",
         "-v",
         f"{BPFTIME_ROOT}:/bpftime",
+        "-v",
+        f"{RUNTIME_ROOT}:/runtime:ro",
         "-v",
         "/sys/kernel/btf:/sys/kernel/btf:ro",
         "-v",
@@ -219,6 +231,10 @@ def require_artifacts(systems: list[str], exp: str) -> None:
             ):
                 if not p.exists():
                     missing.append(str(p))
+        if "aegean" in systems:
+            for p in (AEGEAN_HOOK_SO, AEGEAN_POLICY_SO):
+                if not p.exists():
+                    missing.append(str(p))
     if exp in ("syscall", "all", "table3"):
         if not VICTIM_BIN.exists():
             missing.append(str(VICTIM_BIN))
@@ -248,11 +264,16 @@ def run_uprobe(systems: list[str], iterations: int, uprobe_iters: int) -> dict:
                 env = os.environ.copy()
                 env["LD_PRELOAD"] = str(SYSCALL_SERVER_SO)
                 server = start_server([str(UPROBE_BIN)], env=env)
+            elif system == "aegean":
+                print("[bench] using aegean userspace trampoline policy")
 
             for i in range(iterations):
                 env = os.environ.copy()
                 if system == "bpftime":
                     env["LD_PRELOAD"] = str(AGENT_SO)
+                elif system == "aegean":
+                    env["LD_PRELOAD"] = str(AEGEAN_HOOK_SO)
+                    env["AEGEAN_USER_POLICY"] = str(AEGEAN_POLICY_SO)
                 print(f"[bench] uprobe/{system} run {i + 1}/{iterations}")
                 out = run_cmd(
                     [str(TEST_BIN), "1", str(uprobe_iters)],
@@ -316,6 +337,10 @@ def run_syscall(systems: list[str], iterations: int) -> dict:
                         f"bpftime syscall server exited immediately:\n{out}"
                     )
                 server = proc
+            elif system == "aegean":
+                print("[bench] aegean runtime has no syscall hook yet; skip")
+                data[system] = []
+                continue
 
             for i in range(iterations):
                 env = os.environ.copy()
@@ -336,7 +361,7 @@ def run_syscall(systems: list[str], iterations: int) -> dict:
 def write_uprobe_report(path: Path, raw: dict, systems: list[str]) -> None:
     rows = []
     lines = [
-        "# vanilla / eBPF / bpftime uprobe microbenchmark",
+        "# vanilla / eBPF / bpftime / aegean uprobe microbenchmark",
         "",
         f"- Date: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
         f"- Kernel: `{os.uname().release}`",
@@ -344,29 +369,36 @@ def write_uprobe_report(path: Path, raw: dict, systems: list[str]) -> None:
         "",
         "| Operation | "
         + " | ".join(f"{s} (ns)" for s in systems)
-        + " | eBPF/bpftime |",
+        + " | eBPF/bpftime | eBPF/aegean |",
         "|-----------|"
         + "|".join(["------------:"] * len(systems))
-        + "|-------------:|",
+        + "|-------------:|------------:|",
     ]
     for metric in UPROBE_METRICS:
         vals = {s: mean(raw.get(s, {}).get(metric, [])) for s in systems}
-        ratio = (
-            vals["ebpf"] / vals["bpftime"]
-            if "ebpf" in vals
-            and "bpftime" in vals
-            and vals["bpftime"]
-            and vals["bpftime"] == vals["bpftime"]
-            else float("nan")
-        )
+        def ratio(num: str, den: str) -> float:
+            if (
+                num in vals
+                and den in vals
+                and vals[den]
+                and vals[den] == vals[den]
+                and vals[num] == vals[num]
+            ):
+                return vals[num] / vals[den]
+            return float("nan")
+
+        r_bpftime = ratio("ebpf", "bpftime")
+        r_aegean = ratio("ebpf", "aegean")
         cells = " | ".join(
             f"{vals[s]:.2f}" if vals[s] == vals[s] else "n/a" for s in systems
         )
-        ratio_s = f"{ratio:.2f}x" if ratio == ratio else "n/a"
-        lines.append(f"| `{metric}` | {cells} | {ratio_s} |")
+        r_bpftime_s = f"{r_bpftime:.2f}x" if r_bpftime == r_bpftime else "n/a"
+        r_aegean_s = f"{r_aegean:.2f}x" if r_aegean == r_aegean else "n/a"
+        lines.append(f"| `{metric}` | {cells} | {r_bpftime_s} | {r_aegean_s} |")
         row = {"operation": metric}
         row.update({s: vals[s] for s in systems})
-        row["ebpf_over_bpftime"] = ratio
+        row["ebpf_over_bpftime"] = r_bpftime
+        row["ebpf_over_aegean"] = r_aegean
         rows.append(row)
 
     (path / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -383,7 +415,7 @@ def write_uprobe_report(path: Path, raw: dict, systems: list[str]) -> None:
 def write_syscall_report(path: Path, raw: dict, systems: list[str]) -> None:
     vals = {s: mean(raw.get(s, [])) for s in systems}
     lines = [
-        "# vanilla / eBPF / bpftime syscall microbenchmark",
+        "# vanilla / eBPF / bpftime / aegean syscall microbenchmark",
         "",
         f"- Date: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
         f"- Kernel: `{os.uname().release}`",
@@ -443,59 +475,66 @@ def write_table3_report(path: Path, collected: dict, systems: list[str]) -> None
     }
 
     lines = [
-        "# Table 3: Microbenchmark comparison of bpftime and eBPF",
+        "# Table 3: Microbenchmark comparison of eBPF, bpftime and aegean",
         "",
         f"- Date: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
         f"- Kernel: `{os.uname().release}`",
         "- Unit: ns, lower is better",
         "- Helper/map rows use `(batch_1000 - uprobe) / 1000`",
         "- Syscall Tracepoint uses overhead over vanilla `write(/dev/null)`",
+        "- aegean uses the runtime `user` trampoline and native C callbacks",
         "",
-        "| Bench Type | eBPF(ns) | bpftime (ns) | Paper eBPF | Paper bpftime |",
-        "|---|---:|---:|---:|---:|",
+        "| Bench Type | eBPF(ns) | bpftime (ns) | aegean (ns) | Paper eBPF | Paper bpftime |",
+        "|---|---:|---:|---:|---:|---:|",
     ]
 
     vanilla_sys = mean(syscall.get("vanilla", []))
+
+    def sys_uprobe(system: str, metric: str) -> float:
+        if system not in systems:
+            return float("nan")
+        return uprobe_mean(system, metric)
+
+    def sys_helper(system: str, metric: str) -> float:
+        if system not in systems:
+            return float("nan")
+        return per_helper(uprobe_mean(system, metric), uprobe_mean(system, "__bench_uprobe"))
+
+    def sys_syscall(system: str) -> float:
+        if system not in systems:
+            return float("nan")
+        vals = syscall.get(system, [])
+        if not vals or vanilla_sys != vanilla_sys:
+            return float("nan")
+        return mean(vals) - vanilla_sys
+
     for name, kind, metric in spec:
         if kind == "raw":
-            ebpf = uprobe_mean("ebpf", metric) if "ebpf" in systems else float("nan")
-            bpftime = (
-                uprobe_mean("bpftime", metric) if "bpftime" in systems else float("nan")
-            )
+            ebpf = sys_uprobe("ebpf", metric)
+            bpftime = sys_uprobe("bpftime", metric)
+            aegean = sys_uprobe("aegean", metric)
         elif kind == "helper":
-            ebpf = (
-                per_helper(uprobe_mean("ebpf", metric), uprobe_mean("ebpf", "__bench_uprobe"))
-                if "ebpf" in systems
-                else float("nan")
-            )
-            bpftime = (
-                per_helper(
-                    uprobe_mean("bpftime", metric),
-                    uprobe_mean("bpftime", "__bench_uprobe"),
-                )
-                if "bpftime" in systems
-                else float("nan")
-            )
+            ebpf = sys_helper("ebpf", metric)
+            bpftime = sys_helper("bpftime", metric)
+            aegean = sys_helper("aegean", metric)
         else:
-            ebpf = (
-                mean(syscall.get("ebpf", [])) - vanilla_sys
-                if "ebpf" in systems
-                else float("nan")
-            )
-            bpftime = (
-                mean(syscall.get("bpftime", [])) - vanilla_sys
-                if "bpftime" in systems
-                else float("nan")
-            )
+            ebpf = sys_syscall("ebpf")
+            bpftime = sys_syscall("bpftime")
+            aegean = sys_syscall("aegean")
         p_ebpf, p_bpftime = paper[name]
+
+        def fmt(v: float) -> str:
+            return f"{v:.2f}" if v == v else "n/a"
+
         lines.append(
-            f"| {name} | {ebpf:.2f} | {bpftime:.2f} | {p_ebpf:.2f} | {p_bpftime:.2f} |"
+            f"| {name} | {fmt(ebpf)} | {fmt(bpftime)} | {fmt(aegean)} | {p_ebpf:.2f} | {p_bpftime:.2f} |"
         )
         rows.append(
             {
                 "bench": name,
                 "ebpf": ebpf,
                 "bpftime": bpftime,
+                "aegean": aegean,
                 "paper_ebpf": p_ebpf,
                 "paper_bpftime": p_bpftime,
             }
@@ -519,7 +558,7 @@ def main() -> None:
         choices=("uprobe", "syscall", "all", "table3"),
         default="table3",
     )
-    parser.add_argument("--systems", default="vanilla,ebpf,bpftime")
+    parser.add_argument("--systems", default="vanilla,ebpf,bpftime,aegean")
     parser.add_argument("--iterations", type=int, default=10)
     parser.add_argument("--uprobe-iters", type=int, default=100000)
     args = parser.parse_args()
@@ -529,7 +568,7 @@ def main() -> None:
 
     systems = [s.strip() for s in args.systems.split(",") if s.strip()]
     for s in systems:
-        if s not in ("vanilla", "ebpf", "bpftime"):
+        if s not in SYSTEMS:
             raise SystemExit(f"unknown system: {s}")
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")

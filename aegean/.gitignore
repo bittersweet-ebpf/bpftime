@@ -1,3 +1,4 @@
 results/
+build/
 __pycache__/
 *.log

@@ -6,6 +6,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BPFTIME_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+WORKSPACE_ROOT="$(cd "${BPFTIME_ROOT}/../.." && pwd)"
+RUNTIME_ROOT="${AEGEAN_RUNTIME:-${WORKSPACE_ROOT}/runtime}"
 IMAGE="${AEGEAN_BPFTIME_IMAGE:-aegean-bpftime:ubuntu24.04}"
 REBUILD=0
 
@@ -45,9 +47,15 @@ if ! in_container; then
 	git -C "${BPFTIME_ROOT}" submodule update --init --recursive
 	exec_args=()
 	[[ ${REBUILD} -eq 1 ]] && exec_args+=(--rebuild)
+	if [[ ! -d "${RUNTIME_ROOT}/hook/user" ]]; then
+		echo "[compile] runtime tree missing: ${RUNTIME_ROOT}" >&2
+		exit 1
+	fi
 	docker_cmd run --rm \
 		-e AEGEAN_IN_CONTAINER=1 \
+		-e AEGEAN_RUNTIME=/runtime \
 		-v "${BPFTIME_ROOT}:/bpftime" \
+		-v "${RUNTIME_ROOT}:/runtime:ro" \
 		-w /bpftime \
 		"${IMAGE}" \
 		/bpftime/aegean/compile.sh "${exec_args[@]}"
@@ -66,29 +74,7 @@ if [[ ${REBUILD} -eq 1 ]]; then
 	rm -rf benchmark/uprobe/.output benchmark/syscall/.output
 fi
 
-echo "[compile] fetching cargo crates"
-cargo fetch --locked
-
-echo "[compile] fetching Frida devkits for the official benchmark build"
-make deps
-
-echo "[compile] building bpftime with server-side LLVM AOT and unchecked probe helpers"
-export LLVM_CONFIG="${LLVM_CONFIG:-llvm-config}"
-# Paper Table 3 / official benchmark builds disable per-access probe checks.
-export BPFTIME_CHECK_READ=0
-export BPFTIME_CHECK_WRITE=0
-make release FEATURES=llvm-aot FRIDA=1
-
-echo "[compile] building benchmark/test"
-cc -O3 -g benchmark/test.c -pthread -o benchmark/test
-
-echo "[compile] building uprobe benchmark"
-make -C benchmark/uprobe
-
-echo "[compile] building syscall benchmark"
-make -C benchmark/syscall
-
-need=(
+need_bpftime=(
 	target/release/libbpftime-agent.so
 	target/release/libbpftime-syscall-server.so
 	target/release/libbpftime-agent-transformer.so
@@ -99,6 +85,58 @@ need=(
 	benchmark/uprobe/.output/uprobe.bpf.o
 	benchmark/syscall/syscall
 	benchmark/syscall/victim
+)
+
+bpftime_ready=1
+if [[ ${REBUILD} -eq 1 ]]; then
+	bpftime_ready=0
+else
+	for f in "${need_bpftime[@]}"; do
+		if [[ ! -e "${f}" ]]; then
+			bpftime_ready=0
+			break
+		fi
+	done
+fi
+
+if [[ ${bpftime_ready} -eq 1 ]]; then
+	echo "[compile] bpftime artifacts already present; skip rebuild"
+else
+	echo "[compile] fetching cargo crates"
+	cargo fetch --locked
+
+	echo "[compile] fetching Frida devkits for the official benchmark build"
+	make deps
+
+	echo "[compile] building bpftime with server-side LLVM AOT and unchecked probe helpers"
+	export LLVM_CONFIG="${LLVM_CONFIG:-llvm-config}"
+	# Paper Table 3 / official benchmark builds disable per-access probe checks.
+	export BPFTIME_CHECK_READ=0
+	export BPFTIME_CHECK_WRITE=0
+	make release FEATURES=llvm-aot FRIDA=1
+
+	echo "[compile] building benchmark/test"
+	cc -O3 -g benchmark/test.c -pthread -o benchmark/test
+
+	echo "[compile] building uprobe benchmark"
+	make -C benchmark/uprobe
+
+	echo "[compile] building syscall benchmark"
+	make -C benchmark/syscall
+fi
+
+echo "[compile] building aegean runtime trampoline and Table 3 policy"
+RUNTIME_ROOT="${AEGEAN_RUNTIME:-/runtime}"
+if [[ ! -f "${RUNTIME_ROOT}/hook/user/user_tramp.c" ]]; then
+	echo "[compile] runtime sources missing at ${RUNTIME_ROOT}" >&2
+	exit 1
+fi
+make -C "${BPFTIME_ROOT}/aegean" RUNTIME="${RUNTIME_ROOT}"
+
+need=(
+	"${need_bpftime[@]}"
+	aegean/build/libaegean_hook_user.so
+	aegean/build/libaegean_bench_policy.so
 )
 for f in "${need[@]}"; do
 	if [[ ! -e "${f}" ]]; then
